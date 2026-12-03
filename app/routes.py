@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import csv
 import io
-import json
+import sqlite3
 from datetime import datetime
 
 from flask import (
@@ -42,8 +42,10 @@ from .pricing import (
     SchemeError,
     compute_trial,
     load_schemes,
+    load_trial_snapshot,
     month_overview,
     scheme_from_form,
+    save_roles,
     save_schemes,
 )
 
@@ -186,8 +188,15 @@ def trial():
         flash(f"月份参数无效：{month}", "danger")
         month = months[0] if months else ""
 
-    old_scheme, new_scheme, used_saved = load_schemes(conn)
-    result = compute_trial(conn, month, old_scheme, new_scheme) if month else None
+    if month:
+        # Saved prices and this month's readings come from ONE snapshot, so
+        # the page never pairs a freshly saved scheme with a different
+        # committed reading version.
+        old_scheme, new_scheme, used_saved, grouped = load_trial_snapshot(conn, month)
+        result = compute_trial(conn, month, old_scheme, new_scheme, grouped=grouped)
+    else:
+        old_scheme, new_scheme, used_saved = load_schemes(conn)
+        result = None
 
     return render_template(
         "trial.html",
@@ -236,9 +245,42 @@ def trial_calc():
         ), 400
 
     conn = get_db()
-    save_schemes(conn, old_scheme, new_scheme, now_beijing_text())
-    result = compute_trial(conn, month, old_scheme, new_scheme)
-    flash("试算完成：新旧方案已保存，两套费用与缺报状态均基于同一份生效读数。", "success")
+    now_text = now_beijing_text()
+    try:
+        # The web form always carries both roles; one transaction saves both
+        # atomically so a failure leaves the previous pair fully in effect.
+        save_schemes(conn, old_scheme, new_scheme, now_text)
+    except sqlite3.Error as exc:
+        current_app.logger.exception("HTML trial scheme save failed")
+        months = [item["month"] for item in month_overview(conn)]
+        saved_old, saved_new, _ = load_schemes(conn)
+        return render_template(
+            "trial.html",
+            month=month,
+            months=months,
+            old_scheme=saved_old,
+            new_scheme=saved_new,
+            old_prices=saved_old.price_strings(),
+            new_prices=saved_new.price_strings(),
+            result=None,
+            used_saved=True,
+            form_errors=[
+                f"方案保存失败，本次提交未生效，此前已保存的两套方案保持不变。"
+                f"（数据库错误：{exc}）"
+            ],
+            raw_form=request.form,
+            **EXAMPLE_SCHEME_CONTEXT,
+        ), 500
+
+    # Compute from the committed save state: the just-saved pair read back
+    # together with one consistent readings snapshot.
+    snap_old, snap_new, _, grouped = load_trial_snapshot(conn, month)
+    result = compute_trial(conn, month, snap_old, snap_new, grouped=grouped)
+    flash(
+        "试算完成：新旧两套方案已在同一事务中保存；费用与缺报状态按保存生效时的"
+        "两套电价和同一份读数快照计算。",
+        "success",
+    )
     return render_template(
         "trial.html",
         month=month,
@@ -261,8 +303,8 @@ def trial_export():
     if not valid_month(month):
         return "invalid month", 400
     conn = get_db()
-    old_scheme, new_scheme, _ = load_schemes(conn)
-    result = compute_trial(conn, month, old_scheme, new_scheme)
+    old_scheme, new_scheme, _, grouped = load_trial_snapshot(conn, month)
+    result = compute_trial(conn, month, old_scheme, new_scheme, grouped=grouped)
 
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -390,15 +432,50 @@ def api_trial():
     month = str(data.get("month", "")).strip()
     if not valid_month(month):
         return jsonify(error="month 必须为 YYYY-MM"), 400
-    conn = get_db()
-    saved_old, saved_new, _ = load_schemes(conn)
+
+    # Request-supplied schemes are overrides only.  Roles omitted from the
+    # payload are resolved from the committed schemes snapshot below.
+    old_payload = data.get("old")
+    new_payload = data.get("new")
     try:
-        old_scheme = _scheme_from_payload("old", data["old"]) if data.get("old") else saved_old
-        new_scheme = _scheme_from_payload("new", data["new"]) if data.get("new") else saved_new
+        old_request = _scheme_from_payload("old", old_payload) if old_payload else None
+        new_request = _scheme_from_payload("new", new_payload) if new_payload else None
     except SchemeError as exc:
         return jsonify(error="方案参数无效", errors=exc.errors), 400
 
+    conn = get_db()
+
     if data.get("save"):
-        save_schemes(conn, old_scheme, new_scheme, now_beijing_text())
-    result = compute_trial(conn, month, old_scheme, new_scheme)
+        # Persist ONLY the roles the caller actually sent.  A partial save
+        # (e.g. two operators saving old/new separately) must not rewrite the
+        # other role from a stale pair loaded at request start.  All given
+        # roles are written in one transaction; a failure rolls back and the
+        # previously effective schemes remain.
+        roles = [scheme for scheme in (old_request, new_request) if scheme is not None]
+        try:
+            save_roles(conn, roles, now_beijing_text())
+        except sqlite3.Error as exc:
+            current_app.logger.exception("API trial scheme save failed")
+            return (
+                jsonify(
+                    error=(
+                        "方案保存失败，本次写入未生效，此前已保存的方案保持不变："
+                        f"{exc}"
+                    )
+                ),
+                500,
+            )
+
+    # One committed snapshot for the effective schemes and the month readings.
+    # For a save request this is the state right after the role-scoped commit;
+    # for a plain trial it pins unspecified prices and readings together.
+    try:
+        snap_old, snap_new, _, grouped = load_trial_snapshot(conn, month)
+    except sqlite3.Error as exc:
+        current_app.logger.exception("API trial snapshot load failed")
+        return jsonify(error=f"试算数据读取失败：{exc}"), 500
+
+    old_scheme = old_request if old_request is not None else snap_old
+    new_scheme = new_request if new_request is not None else snap_new
+    result = compute_trial(conn, month, old_scheme, new_scheme, grouped=grouped)
     return jsonify(_serialize_result(result))

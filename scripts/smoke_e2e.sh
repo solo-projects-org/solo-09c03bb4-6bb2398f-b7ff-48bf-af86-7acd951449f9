@@ -202,6 +202,47 @@ print("  PASS: recompute with new prices from same snapshot")
 PY
 [ $? -eq 0 ] && ok "price recompute" || bad "price recompute"
 
+section "14. concurrent save:true with one role each (old-only / new-only)"
+# Two operators save different roles at the same time.  The fixed behaviour is
+# that each request writes ONLY its supplied role, so both marker schemes must
+# survive regardless of commit order (the old code rewrote the whole pair and
+# the later request reverted the other role to its stale value).
+python3 - "$TMP/p14_old.json" "$TMP/p14_new.json" <<'PY'
+import json, sys
+json.dump({"month": "2026-11", "save": True,
+           "old": {"prices": ["1.2345"] * 24, "threshold_kwh": "500", "surcharge": "0.20"}},
+          open(sys.argv[1], "w", encoding="utf-8"))
+json.dump({"month": "2026-11", "save": True,
+           "new": {"prices": ["2.3456"] * 24, "threshold_kwh": "700", "surcharge": "0.30"}},
+          open(sys.argv[2], "w", encoding="utf-8"))
+PY
+curl -s -o "$TMP/s14_old_resp.json" -w "%{http_code}" \
+  -X POST "$BASE/api/trial" -H "Content-Type: application/json" \
+  --data-binary "@$TMP/p14_old.json" > "$TMP/s14_old_code" &
+curl -s -o "$TMP/s14_new_resp.json" -w "%{http_code}" \
+  -X POST "$BASE/api/trial" -H "Content-Type: application/json" \
+  --data-binary "@$TMP/p14_new.json" > "$TMP/s14_new_code" &
+wait
+echo "  old-only HTTP $(cat "$TMP/s14_old_code"); new-only HTTP $(cat "$TMP/s14_new_code")"
+python3 - "$DB" "$TMP/s14_old_resp.json" "$TMP/s14_new_resp.json" <<'PY'
+import json, sqlite3, sys
+db, old_resp, new_resp = sys.argv[1:4]
+for p in (old_resp, new_resp):
+    d = json.load(open(p, encoding="utf-8"))
+    assert d["month"] == "2026-11" and "summary" in d and "meters" in d
+conn = sqlite3.connect(db)
+rows = {r[0]: r for r in conn.execute(
+    "SELECT role, prices_json, threshold_kwh, surcharge FROM schemes")}
+old_p0 = json.loads(rows["old"][1])[0]
+new_p0 = json.loads(rows["new"][1])[0]
+print(f"  final old: p0={old_p0} threshold={rows['old'][2]} surcharge={rows['old'][3]}")
+print(f"  final new: p0={new_p0} threshold={rows['new'][2]} surcharge={rows['new'][3]}")
+assert old_p0 == "1.2345" and rows["old"][2] == "500" and rows["old"][3] == "0.20"
+assert new_p0 == "2.3456" and rows["new"][2] == "700" and rows["new"][3] == "0.30"
+print("  PASS: both role-scoped saves survived the overlap")
+PY
+[ $? -eq 0 ] && ok "concurrent role-scoped saves" || bad "concurrent role-scoped saves"
+
 echo
 echo "=================================================="
 if [ "$FAIL" -eq 0 ]; then echo "SMOKE RESULT: ALL CHECKS PASSED"; else echo "SMOKE RESULT: FAILURES PRESENT"; fi

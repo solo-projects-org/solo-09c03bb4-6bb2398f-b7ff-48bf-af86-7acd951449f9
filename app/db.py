@@ -8,6 +8,7 @@ the readings table.
 from __future__ import annotations
 
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +57,19 @@ def connect(db_path: str | Path | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path), timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
+    # Multiple Gunicorn workers (or concurrent first requests) can initialize
+    # a brand-new database at the same instant.  The WAL mode switch takes an
+    # exclusive lock and may raise "database is locked" even with the busy
+    # timeout set, so retry the mode switch with backoff instead of crashing
+    # the worker during boot.
+    for attempt in range(10):
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            break
+        except sqlite3.OperationalError:
+            if attempt == 9:
+                raise
+            time.sleep(0.1 * (attempt + 1))
     conn.execute("PRAGMA synchronous = NORMAL")
     return conn
 

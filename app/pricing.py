@@ -13,6 +13,20 @@ reported with their missing-hour count and are NOT priced.  Both the old and
 new fees (and the missing status) are derived from one grouped snapshot of the
 readings table in a single call, so changing prices can never mix reading
 versions.
+
+Consistency rules for the HTTP layer:
+
+* A ``save: true`` API request persists ONLY the roles explicitly present in
+  the request (``old`` and/or ``new``).  Each role is an independent row, so
+  two operators saving different roles can never rewrite each other's scheme
+  from a stale read-modify-write pair.  All roles of one request are upserted
+  in a single transaction; a write failure rolls the whole request back and
+  the previously effective schemes stay in place.
+* Every trial (page GET, HTML POST, export, JSON API with or without save)
+  loads the effective schemes AND the month's readings inside ONE read
+  transaction, so unspecified prices and readings always come from the same
+  committed snapshot.  SQLite WAL lets CSV imports commit while that snapshot
+  is open, so supplementary readings are never blocked.
 """
 from __future__ import annotations
 
@@ -20,9 +34,10 @@ import calendar
 import json
 import re
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from .config import (
     DEFAULT_NEW_PRICES,
@@ -158,27 +173,56 @@ def load_schemes(conn: sqlite3.Connection) -> tuple[Scheme, Scheme, bool]:
     return old, new, used_saved
 
 
-def save_schemes(conn: sqlite3.Connection, old: Scheme, new: Scheme, now_text: str) -> None:
+SCHEME_UPSERT_SQL = """
+    INSERT INTO schemes (role, prices_json, threshold_kwh, surcharge, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(role) DO UPDATE SET
+        prices_json = excluded.prices_json,
+        threshold_kwh = excluded.threshold_kwh,
+        surcharge = excluded.surcharge,
+        updated_at = excluded.updated_at
+"""
+
+
+def _upsert_scheme(conn: sqlite3.Connection, scheme: Scheme, now_text: str) -> None:
+    conn.execute(
+        SCHEME_UPSERT_SQL,
+        (
+            scheme.role,
+            scheme.to_json(),
+            format(scheme.threshold_kwh, "f"),
+            format(scheme.surcharge, "f"),
+            now_text,
+        ),
+    )
+
+
+def save_roles(
+    conn: sqlite3.Connection,
+    schemes: Iterable[Scheme],
+    now_text: str,
+) -> list[str]:
+    """Persist exactly the supplied schemes (one per role) atomically.
+
+    Only roles present in ``schemes`` are written.  In particular a partial
+    API save (e.g. ``{"save": true, "old": ...}``) never rewrites the ``new``
+    row with a value loaded before a concurrent save.  All upserts share one
+    transaction: any failure rolls back every write of this request, leaving
+    the previously effective schemes untouched.  Returns the saved roles.
+    """
+    scheme_list = list(schemes)
+    roles = [scheme.role for scheme in scheme_list]
     with conn:
-        for scheme in (old, new):
-            conn.execute(
-                """
-                INSERT INTO schemes (role, prices_json, threshold_kwh, surcharge, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(role) DO UPDATE SET
-                    prices_json = excluded.prices_json,
-                    threshold_kwh = excluded.threshold_kwh,
-                    surcharge = excluded.surcharge,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    scheme.role,
-                    scheme.to_json(),
-                    format(scheme.threshold_kwh, "f"),
-                    format(scheme.surcharge, "f"),
-                    now_text,
-                ),
-            )
+        for scheme in scheme_list:
+            _upsert_scheme(conn, scheme, now_text)
+    return roles
+
+
+def save_schemes(
+    conn: sqlite3.Connection, old: Scheme, new: Scheme, now_text: str
+) -> None:
+    """Persist both roles together (the HTML form always submits both)."""
+    save_roles(conn, (old, new), now_text)
 
 
 # ---------------------------------------------------------------------------
@@ -240,6 +284,37 @@ def load_month_rows(conn: sqlite3.Connection, month: str) -> dict[str, list[tupl
     return grouped
 
 
+@contextmanager
+def read_snapshot(conn: sqlite3.Connection):
+    """Pin one SQLite read snapshot across several queries.
+
+    A plain SELECT is its own statement snapshot; reading the schemes table
+    and the readings table in separate statements could therefore observe
+    different committed states under concurrent saves/imports.  One explicit
+    read transaction makes every read see the same committed point in time.
+    In WAL mode this snapshot does not block writers, so CSV supplements can
+    still be committed while a trial is being prepared.
+    """
+    conn.execute("BEGIN")
+    try:
+        yield
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
+
+
+def load_trial_snapshot(
+    conn: sqlite3.Connection, month: str
+) -> tuple[Scheme, Scheme, bool, dict[str, list[tuple[str, int]]]]:
+    """Load effective (old, new) schemes and the month's readings as one snapshot."""
+    with read_snapshot(conn):
+        old_scheme, new_scheme, used_saved = load_schemes(conn)
+        grouped = load_month_rows(conn, month)
+    return old_scheme, new_scheme, used_saved, grouped
+
+
 def price_hour_of(hour_start: str) -> int:
     # Stored format is 'YYYY-MM-DD HH:MM:SS' (Beijing wall time).
     return int(hour_start[11:13])
@@ -264,10 +339,17 @@ def compute_trial(
     month: str,
     old_scheme: Scheme,
     new_scheme: Scheme,
+    grouped: dict[str, list[tuple[str, int]]] | None = None,
 ) -> TrialResult:
-    """Compute old + new fees and missing status from one readings snapshot."""
+    """Compute old + new fees and missing status from one readings snapshot.
+
+    ``grouped`` may be a readings grouping already loaded from a shared
+    ``load_trial_snapshot`` transaction; when omitted the month's readings are
+    loaded in a single query (still one consistent statement snapshot).
+    """
     expected = expected_hours_for_month(month)
-    grouped = load_month_rows(conn, month)
+    if grouped is None:
+        grouped = load_month_rows(conn, month)
 
     result = TrialResult(month=month, expected_hours=expected)
     result.reading_rows = sum(len(v) for v in grouped.values())

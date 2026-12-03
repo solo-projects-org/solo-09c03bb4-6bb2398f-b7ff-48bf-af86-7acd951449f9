@@ -128,7 +128,7 @@
 
   <div class="calc-bar">
     <button class="btn btn-primary btn-xl" type="submit">🧮 开始试算（新 − 旧）</button>
-    <span class="hint">提交后方案保存在本机；再次改价试算不会重新读取 CSV，新旧费用与缺报状态始终基于同一份生效读数。</span>
+    <span class="hint">提交后新旧两套方案在同一事务中保存；试算按保存生效时的两套电价与同一份读数快照计算。只试算不保存（GET 页面 / API 不带 save）时，未填写的电价与读数也取自同一个已提交快照，期间补报仍可正常入库。</span>
   </div>
 </form>
 
@@ -244,7 +244,7 @@
     </div>
     <p class="basis-note">
       计算基准：{{ result.month }} 共 {{ result.reading_rows }} 条生效小时读数、{{ result.meters|length }} 块表
-      （其中 {{ result.missing_count }} 块缺报）。旧/新费用在同一次计算中由同一份读数分组得出。
+      （其中 {{ result.missing_count }} 块缺报）。已保存电价与读数在同一个数据库一致性快照中读取，旧/新费用在同一次计算中由同一份读数分组得出，不会把不同时刻的电价与补报读数混算。
       费用 = Σ(各小时 Wh/1000 × 该小时单价) + max(0, 月总 kWh − 门槛) × 超额附加单价；金额四舍五入到分显示，差额按未舍入值计算。
     </p>
   </section>

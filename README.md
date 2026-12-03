@@ -61,8 +61,11 @@
 ├── samples/               # 可下载上传的样表（见上表）
 ├── scripts/
 │   ├── generate_sample.py # 重新生成样表
-│   └── smoke_e2e.sh       # 对运行中的服务做 13 组关键操作冒烟
-├── tests/test_trial.py    # 12 个 pytest 用例（Test Client + 直算引擎）
+│   └── smoke_e2e.sh       # 对运行中的服务做 14 组关键操作冒烟（含并发分角色保存）
+├── tests/
+│   ├── test_trial.py              # 12 个契约/引擎用例（Test Client + 直算引擎）
+│   └── test_consistency_fix.py    # 9 个本轮一致性/并发/失败回滚回归用例
+├── VERIFICATION.md        # 本轮修复的交付核对报告（不进入 Docker 镜像）
 ├── wsgi.py                # Gunicorn / 直接运行入口（app = create_app()）
 ├── requirements.txt       # Flask + gunicorn
 ├── requirements-dev.txt   # 额外 pytest
@@ -137,57 +140,126 @@ bash scripts/smoke_e2e.sh            # 默认 BASE_URL=http://127.0.0.1:8000
   }
   ```
   省略 `old/new` 时使用已保存方案或内置默认；返回每表状态、漏报小时、
-  kWh、旧/新费用与差额（Decimal 字符串，避免浮点歧义）。
+  kWh、旧/新费用与差额（Decimal 字符串，避免浮点歧义）。请求与响应字段格式保持不变。
+
+  **保存与快照语义（2026-12-03 修复后）**：
+  - `save` 缺省或为 `false`：只试算、不写库。请求里给出的 `old/new` 仅作为本次试算的覆盖值；
+    省略的角色从数据库中**已提交的方案快照**读取。
+  - `save: true`：**只写请求中实际给出的方案角色**。例如两人分别用
+    `{"save": true, "old": ...}` 与 `{"save": true, "new": ...}` 保存，两个请求各自只
+    upsert `schemes` 表中自己的那一行，后生效的请求不会再把另一套改回旧值。同一请求携带的
+    多个角色在**一个事务**内写入；写入失败（如数据库错误）返回 HTTP 500 与
+    `{"error": "方案保存失败…"}`，本请求的全部写入回滚，此前已生效的两套方案保持不变。
+  - 任何试算路径（GET `/trial`、网页 POST、导出 CSV、JSON API）都在**同一个只读事务**里
+    读取“生效方案 + 当月读数分组”，因此未指定的电价与读数来自同一份已提交快照，不会把
+    刚换掉的电价和另一时刻的补报读数混算。SQLite WAL 下该只读快照不阻塞写入，试算期间
+    的 CSV 补报仍可正常入库。
+
+## 本轮修复：并发分角色保存与试算快照一致性（2026-12-03）
+
+### 修复的缺陷
+
+1. **`save: true` 整对覆盖导致跨角色丢失更新（任务主场景）**。
+   旧 `POST /api/trial` 在请求开始时读出 `(saved_old, saved_new)`，即使请求只带
+   `old`，保存时也调用 `save_schemes(conn, old, new)` 把**两套**方案一起写回；
+   两人分别保存旧/新电价且请求交叠时，后提交的请求会用自己加载的陈旧 counterpart
+   把另一套改回原值，而两个请求都返回成功。已用确定性交错脚本复现：基线代码下
+   old-only 与 new-only 两个并发保存后，`new` 被后写的整对覆盖回 `0.90`（应为 `2.22`）。
+2. **只试算时电价与读数可能来自不同提交时刻**。旧路径先 `SELECT * FROM schemes`、
+   再在 `compute_trial` 里另开查询读读数，两条语句各自的快照之间若发生保存/补报，
+   就可能把“刚换掉的电价”和“另一时刻的读数（含刚补报）”拼在一起计算。
+3. **写入失败缺少契约化处理**。保存异常会直接冒泡成 500 页/异常，且需要明确保证
+   此前已生效方案不被半写破坏。
+4. **多 worker 首启竞态加固**。Compose 镜像 CMD 用 2 个 Gunicorn worker，全新命名卷
+   上两个 worker 同时把空库切到 WAL 时观测到一次 `database is locked` 启动失败
+   （后台任务沙箱中复现）；已在 `db.connect()` 对 WAL 切换加退避重试，并把镜像
+   CMD 改为 `--preload`（app 与建表/WAL 在 master fork 前完成一次）。
+
+### 修复方式（改动文件）
+
+- `app/pricing.py`
+  - 新增 `save_roles(conn, schemes, now_text)`：**只 upsert 传入的角色**，所有角色
+    共用一个 `with conn` 事务，任一失败整体回滚；`save_schemes(old, new)` 变为其
+    “两套一起存”的兼容包装（网页表单始终两套齐全）。
+  - 新增 `read_snapshot()` 与 `load_trial_snapshot(conn, month)`：在**一个显式只读
+    事务**内依次读取两套方案与当月读数分组，得到跨表一致快照；WAL 下不阻塞写。
+  - `compute_trial(..., grouped=None)` 可复用该快照的读数分组；不传时行为不变。
+- `app/routes.py`
+  - `GET /trial`、`POST /trial`（网页一次保存两套）、`GET /trial/export`、
+    `POST /api/trial` 全部改为经 `load_trial_snapshot` 取数/算费。
+  - API：先解析并校验请求中实际给出的 `old/new`（缺省为 `None`）；`save` 为真时
+    只把给出的角色交给 `save_roles`；捕获 `sqlite3.Error` 返回 **HTTP 500** 与
+    `{"error": "方案保存失败，本次写入未生效，此前已保存的方案保持不变：…"}`；
+    随后用快照中的已提交方案补全未指定角色，再与同快照读数一起计算。
+  - 网页 POST：两套方案在同一事务保存；保存失败返回 500 并在页面显示错误条、
+    保留用户输入与此前已保存方案；成功后按读回的生效方案 + 快照读数渲染。
+  - **API 请求/响应字段格式完全不变**（`_serialize_result` 未改）。
+- `app/db.py`：WAL 模式切换的 OperationalError 退避重试（最多 10 次）。
+- `Dockerfile`：CMD 增加 `--preload`（仍是 `gunicorn -b 0.0.0.0:8000 -w 2 … wsgi:app`）。
+- `scripts/smoke_e2e.sh`：新增**第 14 组**——两个 curl 并发分别 `save:true` 只带
+  old / 只带 new，直接查 SQLite 断言两套标记值都存活。
+- `tests/test_consistency_fix.py`（新增 9 个用例）：部分保存不碰另一角色（含
+  updated_at）、顺序双角色保存、屏障强制交叠的线程并发保存、无 save 不写库且
+  合并结果与引擎同快照一致、`save:false` 不写、只读快照固定视图且不阻塞另一连接
+  补报、触发器注入写入失败时 API/网页均报错且旧方案完整保留、非法方案仍 400。
+- `app/templates/trial.html`：更新试算条与结果基准说明，明示快照与补报不阻塞语义。
 
 ## 交付前实测结果（本沙箱，2026-12-03）
 
-> 本环境为非 root 的 Linux 沙箱：无 docker/podman 命令与 daemon、无系统 pip/venv。
-> 我用 get-pip 引导后把 Flask 3.0.3 / gunicorn 23.0.0 / pytest 8.3.3 装到
-> 仓库外的本地目标目录 `.pydeps/`（已被 `.gitignore`/`.dockerignore` 排除）用于验证；
-> 容器内则按 `requirements.txt` 正常安装。
+> 环境为非 root Linux 沙箱：**无 docker/podman 二进制与 daemon、无 root/sudo、
+> 无 newuidmap/rootlesskit**，因此无法在此实际执行 `docker compose build/up`。
+> 验证用依赖（Flask 3.0.3 / gunicorn 23.0.0 / pytest 8.3.3 / PyYAML）经 pip wheel
+> 安装到仓库内已被 `.gitignore`/`.dockerignore` 排除的 `.pydeps/`；容器内仍按
+> `requirements.txt` 由 Docker 正常安装。
 
-1. **单元/契约测试：`pytest tests/ -q` → `12 passed`**，覆盖：
-   样表导入行数与 M007 缺 24h、无效批次整批回滚且旧数据不变、退回留痕、
-   更正 upsert 与重复上传幂等、补报后转完整、CSV 各类非法行/时区偏移/多月份/
-   文件内冲突重复、手算计费公式（744h×1kWh 的两套方案精确值）、
-   HTML 表单与 JSON API 一致性、方案持久化与非法方案 400、改价前后读数快照不变、
-   样表下载白名单、导出 CSV。
-2. **以 Dockerfile 中的同一命令启动 Gunicorn**
-   （`python -m gunicorn -b 127.0.0.1:8000 -w 2 wsgi:app`，等价于镜像 CMD），
-   运行 `bash scripts/smoke_e2e.sh` → **`SMOKE RESULT: ALL CHECKS PASSED`**（13 组）。
-   关键实测数字（主样表 + 内置示例方案，补报/更正之前）：
-
-   | 表号 | 月电量 kWh | 旧费用 元 | 新费用 元 | 差额(新−旧) 元 | 判定 |
-   |---|---:|---:|---:|---:|---|
-   | M001 | 4206.07 | 2373.64 | 3118.78 | **+745.14** | 上涨 |
-   | M002 | 2603.61 | 1431.98 | 1786.48 | **+354.50** | 上涨 |
-   | M003 | 8608.54 | 5015.12 | 6577.49 | **+1562.37** | 上涨 |
-   | M004 | 3200.01 | 1770.00 | 2044.76 | **+274.75** | 上涨 |
-   | M005 | 1801.10 | 990.60 | 1327.62 | **+337.02** | 上涨 |
-   | M006 | 2393.25 | 1316.29 | 1289.89 | **−26.39** | 下降 |
-   | M007 | — | — | — | 漏报 24 小时 | 缺报，不试算 |
-
-   合计（仅 6 张完整表）：旧 ¥12,897.64、新 ¥16,145.02、差额 **+¥3,247.38**，
-   上涨 5 表 / 下降 1 表。无效样例上传返回 400，SQLite 读数仍为 5016 行、
-   混入的 M901 为 0 行、`import_batches` 增加一条 rejected；
-   更正后 M001 指定时刻 Wh=1500（批次 `updated=3`）；
-   补报后读数 5040 行、7 表全部完整；导出 CSV 与页面一致；
-   用极端价格再次试算，`reading_rows` 始终为同一份快照。
-3. **静态校验**：所有 Python 文件 `py_compile` 通过；`smoke_e2e.sh` `bash -n` 通过；
-   `docker-compose.yml` 经 YAML 解析通过（service `energy-trial` + 命名卷 `energy-data`）。
+1. **自动化测试：`PYTHONPATH=.pydeps python3 -m pytest tests/ -q` → `21 passed`**
+   （原 `test_trial.py` 12 个全部保持通过，新增 `test_consistency_fix.py` 9 个）。
+2. **缺陷复现→修复对照**：修复前用屏障强制两个并发部分保存交叠，确定性复现
+   “另一套被改回原值”（最终 new p0=`0.90`，期望 `2.22`，脚本退出码 2）；
+   修复后同一交错脚本与 pytest 并发用例均通过（最终 old=`1.11/500/0.2`、
+   new=`2.22/700/0.3`）。
+3. **以更新后的 Dockerfile 同一 CMD 真实启动双 worker**：
+   `DB_PATH=/tmp/verify/live.db PYTHONPATH=.pydeps python3 -m gunicorn -b 127.0.0.1:8000 -w 2 --preload --timeout 60 wsgi:app`
+   （与镜像 CMD 逐字等价；全新数据库约 1 秒后 `/healthz` 200），随后运行
+   `DB_PATH=/tmp/verify/live.db bash scripts/smoke_e2e.sh` →
+   **`SMOKE RESULT: ALL CHECKS PASSED`（14 组）**。第 7 组在主样表 + 内置示例
+   方案下复现历史数字：合计旧 ¥12,897.64、新 ¥16,145.02、差额 +¥3,247.38
+   （M001 +745.14、M002 +354.50、M003 +1562.37、M004 +274.75、M005 +337.02、
+   M006 −26.39；M007 漏报 24h 不计费）；无效批次 400 且读数仍 5016 行、
+   M901=0；更正 `updated=3`（M001 指定时刻=1500）；补报后 5040 行、7 表完整。
+4. **新增关键场景的真实 HTTP 核验（`/tmp/verify/live_extra.py`，对双 worker 服务）**：
+   - 月份选择：`GET /trial?month=2026-12` 200 且显示“2026-12 还没有读数”；
+     `GET /trial` 默认渲染 2026-11 结果；非法月份回退到有效月；导出 CSV 正常。
+   - 线程并发 old-only/new-only `save:true`（客户端屏障对齐）→ 两个 200，
+     SQLite 中 old=`3.3333/600/0.25`、new=`4.4444/800/0.35` 同时存活。
+   - 在数据库上安装 `BEFORE UPDATE` 失败触发器注入写入故障：双角色保存返回
+     **HTTP 500** 且错误体含“方案保存失败”，此前 `3.3333/4.4444` 两套方案原样保留
+     （含先执行的 old upsert 被整事务回滚）；删除触发器后 old-only 保存恢复 200，
+     new 仍为 `4.4444`。
+   - API 响应顶层键与 summary/meters 结构不变；补报后 `reading_rows=5040`、
+     `meter_count=7/complete=7/missing=0`，金额仍为 Decimal 字符串。
+5. **静态核对**：所有 Python 文件 `py_compile` 通过；`smoke_e2e.sh` `bash -n`
+   通过；`docker-compose.yml` 经 YAML 解析通过（service `energy-trial`、端口
+   `8000:8000`、`DB_PATH=/data/energy.db`、命名卷 `energy-data`、healthcheck 齐全）。
 
 ## 未完成项 / 已知限制
 
-- **未能在本沙箱实际执行 `docker compose build/up`**：环境中没有 Docker CLI/守护进程，
-  且当前用户无 root/sudo。Dockerfile 基于标准 `python:3.11-slim`、仅安装
-  Flask/Gunicorn 两个纯 Python 依赖，且镜像的启动命令已在本地用同版本 Gunicorn
-  真实跑通；但镜像构建与 Compose 编排需在有 Docker 的环境中做最后一次确认。
+- **未能在本沙箱实际执行 `docker compose build/up`**：环境无 Docker CLI/守护进程、
+  无 root/sudo 与 rootless 容器运行时。已用与 Dockerfile 完全相同的 Gunicorn
+  命令（含 `--preload -w 2`）、同版本依赖、相同的 WAL/SQLite 与 Compose 同款
+  环境变量在本机真实跑通 14 组冒烟与额外并发/故障场景；但镜像构建与 Compose
+  编排（命名卷挂载、healthcheck、端口映射）仍建议在有 Docker 的环境执行一次
+  `docker compose up --build` 做最终确认（预期 `http://localhost:8000/healthz`
+  返回 `{"status":"ok"}`，数据持久化于 `energy-data` 卷）。
+- 沙箱内无浏览器，未做真实浏览器点击/截图；网页行为由 Flask Test Client、
+  curl 冒烟与模板渲染断言覆盖（月份下拉/可选月份、表单回显、错误条均有断言）。
 - 无登录/权限与多用户隔离，定位为能耗员单机/内网工具；生产部署请设置 `SECRET_KEY`
-  （Compose 已支持环境变量）并按需加反向代理/HTTPS。
+  （Compose 已支持环境变量）并按需加反向代理/HTTPS。本次的并发正确性针对
+  SQLite + 单库多 worker/多请求场景；若将来换成多实例共享数据库需另行评估。
 - 表号来自导入数据，没有独立“电表台账”：从未出现在任何 CSV 中的表无法被列出；
   “缺报”指已出现的表在目标月缺少整点小时。
 - 方案配置是全局保存的（不按月份绑定）；试算始终对当前所选月份的读数执行。
 - CSV 时间只接受整点小时起点（分/秒非 0 即判无效），这是需求口径；
   不支持 15/30 分钟粒度。
-- 沙箱内无浏览器，未做真实浏览器截图/前端点击测试；页面行为由 Flask Test Client、
-  curl 冒烟与模板渲染断言覆盖。
+- 仓库 git 索引在归档解压后处于“已暂存删除 + 工作区未跟踪”状态，本轮未执行
+  git commit（按约定仅在用户要求时提交）；所有改动均在工作区文件中。
