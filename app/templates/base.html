@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}园区分时电价试算{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="container topbar-inner">
+    <a class="brand" href="{{ url_for('main.index') }}">
+      <span class="brand-mark">⚡</span>
+      <span>园区分时电价试算台</span>
+    </a>
+    <nav class="nav">
+      <a href="{{ url_for('main.index') }}" class="{{ 'active' if request.endpoint == 'main.index' else '' }}">① 导入抄表</a>
+      <a href="{{ url_for('main.trial') }}" class="{{ 'active' if request.endpoint in ('main.trial', 'main.trial_calc', 'main.trial_export') else '' }}">② 新旧方案试算</a>
+    </nav>
+  </div>
+</header>
+
+<main class="container page">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      <div class="flashes">
+        {% for category, message in messages %}
+          <div class="alert alert-{{ category }}">
+            <span class="alert-icon">{% if category == 'success' %}✓{% elif category == 'danger' %}✕{% else %}ℹ{% endif %}</span>
+            <span>{{ message }}</span>
+          </div>
+        {% endfor %}
+      </div>
+    {% endif %}
+  {% endwith %}
+
+  {% block content %}{% endblock %}
+
+  <footer class="footer">
+    <div>数据保存在本机 SQLite · 北京时间整点小时 · 电量按非负整数 Wh 导入</div>
+    <div>计费：小时单价 × 各小时电量 + 超月门槛电量 × 超额附加单价</div>
+  </footer>
+</main>
+</body>
+</html>

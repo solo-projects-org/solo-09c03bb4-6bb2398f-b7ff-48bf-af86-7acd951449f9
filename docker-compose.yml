@@ -1,0 +1,26 @@
+services:
+  energy-trial:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: energy-trial:latest
+    container_name: energy-trial
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite database inside the persistent volume.
+      DB_PATH: /data/energy.db
+      # Override for production if desired (flash sessions).
+      SECRET_KEY: ${SECRET_KEY:-energy-trial-compose-dev-secret}
+    volumes:
+      - energy-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 6
+
+volumes:
+  energy-data:

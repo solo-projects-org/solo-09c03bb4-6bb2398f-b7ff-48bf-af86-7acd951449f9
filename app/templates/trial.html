@@ -1,0 +1,280 @@
+{% extends "base.html" %}
+{% block title %}新旧方案试算 · 园区分时电价试算台{% endblock %}
+
+{% macro price_cell(role, hour, values, raw_form) %}
+  {% set name = role ~ '_p' ~ hour %}
+  <label class="hour-cell">
+    <span class="hour-label">{{ '%02d'|format(hour) }}:00</span>
+    <input type="number" name="{{ name }}" min="0" max="1000000" step="0.0001"
+           inputmode="decimal" required
+           value="{{ raw_form.get(name) if raw_form is not none else values[hour] }}"
+           aria-label="{{ '旧' if role == 'old' else '新' }}方案 {{ hour }} 点单价（元/kWh）">
+  </label>
+{% endmacro %}
+
+{% block content %}
+<section class="page-head">
+  <div>
+    <h1>新旧电价方案试算</h1>
+    <p class="lede">分别填写旧方案与新方案：每日 24 个小时单价（元/kWh）、月用电门槛（kWh）与超额附加单价（元/kWh）。</p>
+  </div>
+  <form method="get" action="{{ url_for('main.trial') }}" class="month-picker">
+    <label for="month-select">试算月份（北京时间自然月）</label>
+    <select id="month-select" name="month" onchange="this.form.submit()">
+      {% for m in months %}
+        <option value="{{ m }}" {{ 'selected' if m == month else '' }}>{{ m }}</option>
+      {% endfor %}
+      {% if month and month not in months %}
+        <option value="{{ month }}" selected>{{ month }}（暂无读数）</option>
+      {% endif %}
+    </select>
+    <noscript><button class="btn btn-primary btn-sm" type="submit">切换</button></noscript>
+    <a class="btn btn-ghost btn-sm" href="{{ url_for('main.index') }}#import">+ 导入/补报</a>
+  </form>
+</section>
+
+{% if form_errors %}
+  <div class="alert alert-danger">
+    <span class="alert-icon">✕</span>
+    <div>
+      <b>方案参数有误，未开始试算：</b>
+      <ul class="error-list">
+        {% for err in form_errors %}<li>{{ err }}</li>{% endfor %}
+      </ul>
+    </div>
+  </div>
+{% endif %}
+
+{% if not months %}
+  <section class="card">
+    <div class="empty-state">
+      <div class="empty-icon">📊</div>
+      <p><b>还没有任何月份的抄表读数。</b></p>
+      <p class="hint">请先在首页导入一个自然月的 CSV（可下载样表体验）。</p>
+      <a class="btn btn-primary" href="{{ url_for('main.index') }}#import">前往导入 CSV</a>
+    </div>
+  </section>
+{% else %}
+<form method="post" action="{{ url_for('main.trial_calc') }}" id="trial-form">
+  <input type="hidden" name="month" value="{{ month }}">
+
+  <div class="scheme-grid">
+    <!-- 旧方案 -->
+    <section class="card scheme-card scheme-old"
+             data-role="old"
+             data-example-prices='{{ example_old_prices | tojson }}'
+             data-example-threshold="{{ example_old_threshold }}"
+             data-example-surcharge="{{ example_old_surcharge }}">
+      <header class="scheme-head">
+        <h2><span class="scheme-tag tag-old">旧方案</span>现行电价</h2>
+        <button type="button" class="btn btn-ghost btn-sm fill-example" data-target="old">填入内置示例</button>
+      </header>
+      <div class="price-grid">
+        {% for h in range(24) %}{{ price_cell('old', h, old_prices, raw_form) }}{% endfor %}
+      </div>
+      <div class="scheme-params">
+        <label class="field inline-field">
+          <span class="field-label">月用电门槛</span>
+          <div class="input-unit">
+            <input type="number" name="old_threshold" min="0" step="0.01" required
+                   value="{{ raw_form.get('old_threshold') if raw_form is not none else old_scheme.threshold_kwh }}">
+            <span class="unit">kWh</span>
+          </div>
+        </label>
+        <label class="field inline-field">
+          <span class="field-label">超额附加单价</span>
+          <div class="input-unit">
+            <input type="number" name="old_surcharge" min="0" step="0.0001" required
+                   value="{{ raw_form.get('old_surcharge') if raw_form is not none else old_scheme.surcharge }}">
+            <span class="unit">元/kWh</span>
+          </div>
+        </label>
+      </div>
+    </section>
+
+    <!-- 新方案 -->
+    <section class="card scheme-card scheme-new"
+             data-role="new"
+             data-example-prices='{{ example_new_prices | tojson }}'
+             data-example-threshold="{{ example_new_threshold }}"
+             data-example-surcharge="{{ example_new_surcharge }}">
+      <header class="scheme-head">
+        <h2><span class="scheme-tag tag-new">新方案</span>分时电价</h2>
+        <button type="button" class="btn btn-ghost btn-sm fill-example" data-target="new">填入内置示例</button>
+      </header>
+      <div class="price-grid">
+        {% for h in range(24) %}{{ price_cell('new', h, new_prices, raw_form) }}{% endfor %}
+      </div>
+      <div class="scheme-params">
+        <label class="field inline-field">
+          <span class="field-label">月用电门槛</span>
+          <div class="input-unit">
+            <input type="number" name="new_threshold" min="0" step="0.01" required
+                   value="{{ raw_form.get('new_threshold') if raw_form is not none else new_scheme.threshold_kwh }}">
+            <span class="unit">kWh</span>
+          </div>
+        </label>
+        <label class="field inline-field">
+          <span class="field-label">超额附加单价</span>
+          <div class="input-unit">
+            <input type="number" name="new_surcharge" min="0" step="0.0001" required
+                   value="{{ raw_form.get('new_surcharge') if raw_form is not none else new_scheme.surcharge }}">
+            <span class="unit">元/kWh</span>
+          </div>
+        </label>
+      </div>
+    </section>
+  </div>
+
+  <div class="calc-bar">
+    <button class="btn btn-primary btn-xl" type="submit">🧮 开始试算（新 − 旧）</button>
+    <span class="hint">提交后方案保存在本机；再次改价试算不会重新读取 CSV，新旧费用与缺报状态始终基于同一份生效读数。</span>
+  </div>
+</form>
+
+{% if result %}
+  {% if result.meters %}
+  <section class="card result-card">
+    <div class="result-head">
+      <h2>试算结果 · {{ result.month }}（应报 {{ result.expected_hours }} 小时/表）</h2>
+      <a class="btn btn-ghost btn-sm" href="{{ url_for('main.trial_export', month=month) }}">⬇ 导出结果 CSV</a>
+    </div>
+
+    <div class="summary-cards">
+      <div class="stat-card"><span class="stat-label">表计总数</span><span class="stat-value">{{ result.meters|length }}</span></div>
+      <div class="stat-card"><span class="stat-label">完整计费表</span><span class="stat-value stat-ok">{{ result.complete_count }}</span></div>
+      <div class="stat-card"><span class="stat-label">缺报表（不计费）</span><span class="stat-value stat-warn">{{ result.missing_count }}</span></div>
+      <div class="stat-card"><span class="stat-label">旧方案合计</span><span class="stat-value">¥{{ result.old_total|money }}</span></div>
+      <div class="stat-card"><span class="stat-label">新方案合计</span><span class="stat-value">¥{{ result.new_total|money }}</span></div>
+      <div class="stat-card {{ 'stat-up' if result.delta_total > 0 else ('stat-down' if result.delta_total < 0 else '') }}">
+        <span class="stat-label">合计差额（新−旧）</span>
+        <span class="stat-value">{{ result.delta_total|delta }} 元</span>
+      </div>
+      <div class="stat-card stat-up-card"><span class="stat-label">费用上涨 / 下降 / 持平</span>
+        <span class="stat-value"><span class="text-up">▲{{ result.up_count }}</span> / <span class="text-down">▼{{ result.down_count }}</span> / {{ result.flat_count }}</span></span>
+      </div>
+    </div>
+
+    {% set risers = result.meters | selectattr('status', 'equalto', 'complete') | sort(attribute='delta', reverse=true) %}
+    <div class="change-lists">
+      <div class="change-list-box change-up">
+        <h3>🔺 换价后费用上涨的电表（按差额降序）</h3>
+        {% set up_meters = risers | selectattr('delta', '>', 0.005) | list %}
+        {% if up_meters %}
+          <div class="chip-row">
+            {% for m in up_meters %}
+              <span class="chip chip-up">{{ m.meter_id }} <b>+{{ m.delta|money }}</b> 元</span>
+            {% endfor %}
+          </div>
+        {% else %}<p class="hint">没有费用上涨的完整表。</p>{% endif %}
+      </div>
+      <div class="change-list-box change-down">
+        <h3>🔻 费用下降的电表</h3>
+        {% set down_meters = risers | selectattr('delta', '<', -0.005) | list %}
+        {% if down_meters %}
+          <div class="chip-row">
+            {% for m in down_meters %}
+              <span class="chip chip-down">{{ m.meter_id }} <b>{{ m.delta|money }} 元</b></span>
+            {% endfor %}
+          </div>
+        {% else %}<p class="hint">没有费用下降的完整表。</p>{% endif %}
+      </div>
+    </div>
+
+    <div class="table-wrap result-table-wrap">
+      <table class="data-table result-table">
+        <thead>
+          <tr>
+            <th>表号</th>
+            <th>状态</th>
+            <th class="num">应报/实报小时</th>
+            <th class="num">漏报小时</th>
+            <th class="num">月用电量(kWh)</th>
+            <th class="num">旧方案费用(元)</th>
+            <th class="num">新方案费用(元)</th>
+            <th class="num">差额(新−旧, 元)</th>
+            <th>判定</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for m in result.meters %}
+            {% if m.status == 'missing' %}
+              <tr class="row-missing">
+                <td><b>{{ m.meter_id }}</b></td>
+                <td><span class="badge badge-warn">缺报</span></td>
+                <td class="num">{{ m.expected_hours }} / {{ m.reported_hours }}</td>
+                <td class="num"><b class="text-warn">{{ m.missing_hours }}</b></td>
+                <td class="num">—</td>
+                <td class="num"><span class="muted">不试算</span></td>
+                <td class="num"><span class="muted">不试算</span></td>
+                <td class="num"><span class="muted">—</span></td>
+                <td><span class="hint">漏报 {{ m.missing_hours }} 小时，补齐后再算</span></td>
+              </tr>
+            {% else %}
+              <tr>
+                <td><b>{{ m.meter_id }}</b></td>
+                <td><span class="badge badge-ok">完整</span></td>
+                <td class="num">{{ m.expected_hours }} / {{ m.reported_hours }}</td>
+                <td class="num">0</td>
+                <td class="num">{{ m.total_kwh|kwh }}</td>
+                <td class="num">{{ m.old_cost|money }}</td>
+                <td class="num">{{ m.new_cost|money }}</td>
+                <td class="num {{ 'text-up' if m.delta > 0.005 else ('text-down' if m.delta < -0.005 else 'muted') }}">
+                  <b>{{ m.delta|delta }}</b>
+                </td>
+                <td>
+                  {% if m.delta > 0.005 %}<span class="badge badge-up">上涨</span>
+                  {% elif m.delta < -0.005 %}<span class="badge badge-down">下降</span>
+                  {% else %}<span class="badge badge-muted">持平</span>{% endif %}
+                </td>
+              </tr>
+            {% endif %}
+          {% endfor %}
+        </tbody>
+        <tfoot>
+          <tr class="total-row">
+            <td colspan="5">合计（仅完整计费表，缺报表不计入）</td>
+            <td class="num">{{ result.old_total|money }}</td>
+            <td class="num">{{ result.new_total|money }}</td>
+            <td class="num {{ 'text-up' if result.delta_total > 0 else ('text-down' if result.delta_total < 0 else '') }}">{{ result.delta_total|delta }}</td>
+            <td></td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+    <p class="basis-note">
+      计算基准：{{ result.month }} 共 {{ result.reading_rows }} 条生效小时读数、{{ result.meters|length }} 块表
+      （其中 {{ result.missing_count }} 块缺报）。旧/新费用在同一次计算中由同一份读数分组得出。
+      费用 = Σ(各小时 Wh/1000 × 该小时单价) + max(0, 月总 kWh − 门槛) × 超额附加单价；金额四舍五入到分显示，差额按未舍入值计算。
+    </p>
+  </section>
+  {% else %}
+  <section class="card">
+    <div class="empty-state">
+      <div class="empty-icon">📭</div>
+      <p><b>{{ month }} 还没有读数。</b></p>
+      <a class="btn btn-primary" href="{{ url_for('main.index') }}#import">导入该月 CSV</a>
+    </div>
+  </section>
+  {% endif %}
+{% endif %}
+{% endif %}
+
+<script>
+document.querySelectorAll('.fill-example').forEach(function (btn) {
+  btn.addEventListener('click', function () {
+    var role = btn.getAttribute('data-target');
+    var card = document.querySelector('.scheme-card[data-role="' + role + '"]');
+    var prices = JSON.parse(card.getAttribute('data-example-prices'));
+    prices.forEach(function (p, h) {
+      var input = card.querySelector('input[name="' + role + '_p' + h + '"]');
+      if (input) { input.value = p; }
+    });
+    card.querySelector('input[name="' + role + '_threshold"]').value =
+      card.getAttribute('data-example-threshold');
+    card.querySelector('input[name="' + role + '_surcharge"]').value =
+      card.getAttribute('data-example-surcharge');
+  });
+});
+</script>
+{% endblock %}

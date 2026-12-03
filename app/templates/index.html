@@ -1,0 +1,137 @@
+{% extends "base.html" %}
+{% block title %}导入抄表数据 · 园区分时电价试算台{% endblock %}
+{% block content %}
+<section class="hero">
+  <h1>同一月抄表数据，对比新旧电价</h1>
+  <p class="lede">
+    导入一个自然月的抄表 CSV（表号、北京时间小时起点、非负整数 Wh），
+    填写新旧两套分时方案，即可逐表算出费用与差额，找出换价后费用上涨的电表。
+  </p>
+  <ol class="steps">
+    <li><b>下载样表</b><span>用样表体验，或按相同表头整理真实抄表</span></li>
+    <li><b>导入 CSV</b><span>整批校验，任一无效行全部退回，旧数据不变</span></li>
+    <li><b>填写方案试算</b><span>24 小时单价 + 月门槛 + 超额附加单价</span></li>
+  </ol>
+</section>
+
+<div class="grid-two">
+  <section class="card" id="import">
+    <h2>📥 导入自然月抄表 CSV</h2>
+    <form method="post" action="{{ url_for('main.import_upload') }}" enctype="multipart/form-data" class="import-form">
+      <label class="field">
+        <span class="field-label">数据月份（可选）</span>
+        <input type="month" name="month" value="{{ form_month or '' }}" placeholder="YYYY-MM">
+        <span class="hint">留空则按 CSV 内时间自动识别；文件跨月时必须指定或拆分。</span>
+      </label>
+      <label class="field">
+        <span class="field-label">CSV 文件</span>
+        <input type="file" name="file" accept=".csv,text/csv" required>
+        <span class="hint">表头支持：<code>表号</code> / <code>时间</code> / <code>电量(Wh)</code>（也兼容 meter_id、hour_start、wh 等写法，UTF-8 / GBK 均可）。</span>
+      </label>
+      <button class="btn btn-primary btn-lg" type="submit">校验并导入</button>
+    </form>
+
+    <div class="sample-links">
+      <a class="btn btn-ghost" href="{{ url_for('main.sample_file', filename='sample_readings_2026-11.csv') }}">⬇ 下载可上传样表（2026-11，7 块表）</a>
+      <a class="btn btn-ghost btn-sm" href="{{ url_for('main.sample_file', filename='correction_2026-11.csv') }}">更正样例（3 行）</a>
+      <a class="btn btn-ghost btn-sm" href="{{ url_for('main.sample_file', filename='supplement_2026-11.csv') }}">补报样例（24 行）</a>
+      <a class="btn btn-ghost btn-sm btn-danger-ghost" href="{{ url_for('main.sample_file', filename='invalid_example.csv') }}">无效样例（验证整批退回）</a>
+    </div>
+
+    {% if import_failed %}
+      <div class="import-error-box" role="alert">
+        <h3>⚠ 本批未导入，现有试算数据保持不变</h3>
+        {% if import_failed.format_error %}
+          <p class="error-text">{{ import_failed.format_error }}</p>
+        {% else %}
+          <p>共发现 <b>{{ import_failed.batch.errors|length }}</b> 处无效行（最多展示 100 条）：</p>
+          <div class="error-table-wrap">
+            <table class="error-table">
+              <thead><tr><th style="width:90px">CSV 行号</th><th>问题</th></tr></thead>
+              <tbody>
+                {% for line_no, msg in import_failed.batch.errors %}
+                  <tr><td>第 {{ line_no }} 行</td><td>{{ msg }}</td></tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% endif %}
+      </div>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <h2>🗄 已生效读数（按自然月）</h2>
+    {% if months %}
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr><th>月份</th><th class="num">表数</th><th class="num">读数行</th><th class="num">完整表</th><th class="num">缺报表</th><th></th></tr>
+          </thead>
+          <tbody>
+            {% for m in months %}
+              <tr>
+                <td><b>{{ m.month }}</b></td>
+                <td class="num">{{ m.meter_count }}</td>
+                <td class="num">{{ m.reading_count }}</td>
+                <td class="num"><span class="badge badge-ok">{{ m.complete_meter_count }}</span></td>
+                <td class="num">
+                  {% if m.missing_meter_count > 0 %}
+                    <span class="badge badge-warn">{{ m.missing_meter_count }}</span>
+                  {% else %}
+                    <span class="badge badge-muted">0</span>
+                  {% endif %}
+                </td>
+                <td><a class="btn btn-primary btn-sm" href="{{ url_for('main.trial', month=m.month) }}">去试算 →</a></td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <p class="hint">完整 = 该月全部 {{ months[0].expected_hours }} 个整点小时都有读数；缺报表只统计漏报小时数，不参与费用试算。</p>
+    {% else %}
+      <div class="empty-state">
+        <div class="empty-icon">📂</div>
+        <p>数据库中还没有抄表读数。</p>
+        <p class="hint">请先下载左侧样表并导入，或上传真实 CSV。</p>
+      </div>
+    {% endif %}
+  </section>
+</div>
+
+<section class="card">
+  <h2>📜 最近导入记录</h2>
+  {% if batches %}
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr><th>时间（北京）</th><th>文件</th><th>月份</th><th>结果</th><th class="num">数据行</th><th class="num">新增</th><th class="num">更正</th><th class="num">无变化</th><th>说明 / 错误</th></tr>
+        </thead>
+        <tbody>
+          {% for b in batches %}
+            <tr class="{{ 'row-rejected' if b.status == 'rejected' else '' }}">
+              <td class="nowrap">{{ b.created_at }}</td>
+              <td class="wrap">{{ b.filename }}</td>
+              <td>{{ b.month or '—' }}</td>
+              <td>
+                {% if b.status == 'success' %}
+                  <span class="badge badge-ok">已生效</span>
+                {% else %}
+                  <span class="badge badge-danger">整批退回</span>
+                {% endif %}
+              </td>
+              <td class="num">{{ b.row_count }}</td>
+              <td class="num">{{ b.inserted }}</td>
+              <td class="num">{{ b.updated }}</td>
+              <td class="num">{{ b.unchanged }}</td>
+              <td class="wrap error-summary">{{ b.error_summary or '' }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <div class="empty-state"><p>暂无导入记录。成功与被退回的批次都会留痕。</p></div>
+  {% endif %}
+</section>
+{% endblock %}
